@@ -13,3 +13,5 @@ desktop.ini
 .vscode/
 .env
 *.log
+# Local Netlify folder
+.netlify
