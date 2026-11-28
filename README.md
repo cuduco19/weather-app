@@ -1,6 +1,6 @@
 # Weather Forecast Web App
 
-A responsive, full-stack weather dashboard built with HTML5, modular CSS3, Vanilla JavaScript, an `esbuild` asset pipeline, and a zero-dependency Node.js / Netlify serverless proxy using the OpenWeatherMap API. Features GPS location detection, unit conversion (`°C`/`°F`), coordinate-based search history in `localStorage`, and a 100/100 Lighthouse score.
+A responsive, full-stack weather dashboard built with HTML5, modular CSS3, Vanilla JavaScript, an `esbuild` asset pipeline, and a resilient Node.js / Netlify serverless proxy using the OpenWeatherMap API. Features 10-minute server-side response caching, spoof-resistant per-IP sliding-window rate limiting, GPS location detection, unit conversion (`°C`/`°F`), coordinate-based search history in `localStorage`, automated `node:test` integration tests, and a 100/100 Lighthouse score.
 
 ## Live Demo
 
@@ -8,7 +8,9 @@ A responsive, full-stack weather dashboard built with HTML5, modular CSS3, Vanil
 
 ## Key Features
 
-- **Secure API Proxy & Rate Limiting:** Hides your `OPENWEATHER_API_KEY` on the backend (`server.js` locally and `netlify/functions/weather.js` in production) while enforcing a sliding-window rate limit (30 requests/minute).
+- **10-Minute Server-Side Response Cache (`X-Cache: HIT/MISS`):** Normalizes city queries and rounds coordinates (`~1.1 km`) in a bounded in-memory TTL cache (`200` max entries) to serve repeat lookups immediately without consuming OpenWeatherMap API quota or rate-limit tokens.
+- **Per-IP Sliding-Window Rate Limiting (`429` + `Retry-After`):** Isolates request quotas (`30 requests/minute` per IP) using Netlify's `x-nf-client-connection-ip` header and `.at(-1)` `X-Forwarded-For` fallback to prevent IP spoofing and noisy-neighbor lockouts.
+- **Defensive Upstream Resilience:** Validates query parameters (`400`/`405`), hides `OPENWEATHER_API_KEY` on the backend, and enforces a 5-second upstream `AbortSignal` timeout (`504 Gateway Timeout` / `502 Bad Gateway`).
 - **Real-Time & 5-Day Forecast:** Displays current metrics and a daily midday 5-day grid via responsive CSS Grid.
 - **Coordinate-Based History & GPS:** Saves recent searches with `lat`/`lon` coordinates to eliminate city name ambiguity, alongside one-click browser geolocation.
 
@@ -16,37 +18,51 @@ A responsive, full-stack weather dashboard built with HTML5, modular CSS3, Vanil
 
 ```mermaid
 flowchart LR
-    Browser["<b>Browser (Client)</b><br/>index.html / dist/ (esbuild)<br/>• Renders UI & 5-day forecast grid<br/>• Stores search history & °C/°F state"]
-    Server["<b>Backend Proxy</b><br/>server.js / Netlify Function<br/>• Enforces rate limiting<br/>• Reads OPENWEATHER_API_KEY"]
+    Browser["<b>Browser (Client)</b><br/>index.html / dist/ (esbuild)<br/>• Renders UI & 5-day forecast grid<br/>• Handles Retry-After & localStorage"]
+    Proxy["<b>Shared Backend Proxy</b><br/>lib/weatherProxy.js<br/>(server.js & Netlify Function)<br/>• 10-min TTL Cache (X-Cache)<br/>• Per-IP Rate Limiter (429)<br/>• 5s Upstream Timeout (504)"]
     API["<b>OpenWeatherMap API</b><br/>/weather & /forecast (v2.5)"]
 
-    Browser -- "1. GET /api/weather?q=London" --> Server
-    Server -- "2. Attaches &appid=KEY<br/>& calls OpenWeather" --> API
-    API -- "3. Returns raw JSON" --> Server
-    Server -- "4. Returns clean weather JSON<br/>(API key never exposed)" --> Browser
+    Browser -- "1. GET /api/weather?q=London" --> Proxy
+    Proxy -- "2. Cache MISS: attaches &appid=KEY<br/>& queries OpenWeather (5s timeout)" --> API
+    API -- "3. Returns raw JSON" --> Proxy
+    Proxy -- "4. Caches & returns JSON<br/>(X-Cache, X-RateLimit-*)" --> Browser
 ```
 
 1. **Client Request:** The browser requests `/api/weather` or `/api/forecast` without exposing credentials.
-2. **Server Proxy:** The backend checks rate limits, injects `OPENWEATHER_API_KEY` from environment variables, and queries OpenWeatherMap.
-3. **Response & Render:** Data flows back through the proxy to update the DOM and `localStorage` cache.
+2. **Cache & Rate-Limit Layer (`lib/weatherProxy.js`):** Validates parameters, returns cached responses (`X-Cache: HIT`) immediately when fresh, or enforces per-IP sliding-window limits (`429` + `Retry-After`) before querying OpenWeatherMap with a 5-second timeout.
+3. **Response & Render:** Data flows back through the proxy to update the DOM and `localStorage` search history.
 
 ## Project Structure
 
 ```text
 weather-app/
 ├── index.html                  # Semantic HTML5 markup & LCP image hints
-├── server.js                   # Local Node.js API proxy, rate limiter & static server
+├── server.js                   # Local Node.js static server & API proxy adapter
 ├── netlify.toml                # Netlify build & API redirect configuration
+├── lib/
+│   └── weatherProxy.js         # Shared caching, per-IP rate limiting & validation core
 ├── netlify/
 │   └── functions/
-│       └── weather.js          # Serverless OpenWeather proxy for Netlify
-├── styles/                     # Modular CSS partials (variables, weather, forecast, main)
-├── scripts/                    # Vanilla JS modules (api, storage, render, main)
+│       └── weather.js          # Serverless OpenWeather proxy adapter for Netlify
+├── tests/
+│   └── weather.test.js         # Automated unit & integration tests (node:test)
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # GitHub Actions CI (npm test + esbuild)
+├── styles/
+│   ├── variables.css           # CSS custom properties (theme colors & tokens)
+│   ├── base.css                # Reset, layout card, utility & error styles
+│   ├── weather.css             # Search form, current weather & history chip styles
+│   ├── forecast.css            # Responsive 5-day forecast grid & card styles
+│   └── main.css                # CSS entry point importing all style partials
+├── scripts/
+│   ├── api.js                  # Fetch wrappers, Retry-After handling & retry logic
+│   ├── storage.js              # Coordinate-based localStorage search history
+│   ├── render.js               # DOM rendering, unit conversion & forecast extraction
+│   └── main.js                 # App initialization, event listeners & geolocation
 ├── dist/                       # Production build output (generated by esbuild)
-├── .env                        # Local environment variables (.gitignore excluded)
 ├── .env.example                # Template for required environment variables
-├── .gitignore                  # Excludes .env, node_modules, and .netlify
-├── package.json                # Build scripts (esbuild) and dependencies
+├── package.json                # Build & test scripts (esbuild + node --test)
 └── README.md                   # Project documentation
 ```
 
@@ -67,8 +83,9 @@ weather-app/
    PORT=3000
    OPENWEATHER_API_KEY=your_openweather_api_key_here
    ```
-3. **Build & Run:**
+3. **Test, Build & Run:**
    ```bash
+   npm test
    npm run build
    node --env-file=.env server.js
    ```
