@@ -1,69 +1,56 @@
-// server.js - Minimal Node.js Weather Proxy & Static Server
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
+// server.js - Local Node.js Weather Proxy & Static Server
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { handleWeatherRequest } from './lib/weatherProxy.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const PORT = process.env.PORT || 3000;
-const API_KEY = process.env.OPENWEATHER_API_KEY;
-const OW_BASE = 'https://api.openweathermap.org/data/2.5';
 
 const MIME_TYPES = {
     '.html': 'text/html',
     '.css': 'text/css',
     '.js': 'application/javascript',
+    '.webp': 'image/webp',
     '.png': 'image/png',
-    '.ico': 'image/x-icon'
+    '.ico': 'image/x-icon',
 };
-
-let requestTimestamps = [];
-const WINDOW_MS = 60 * 1000; // 1 minute
-const MAX_REQUESTS = 30; // Allows 15 searches per minute (2 calls per search)
 
 const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, `http://${req.headers.host}`);
-    // 1. Handle API Proxy Routes (/api/weather or /api/forecast)
+
+    // 1. Handle API Proxy Routes (/api/weather or /api/forecast) via shared module
     if (reqUrl.pathname === '/api/weather' || reqUrl.pathname === '/api/forecast') {
-        // Rate limit check (returns 429 if exceeded)
-        const now = Date.now();
-        requestTimestamps = requestTimestamps.filter((timestamp) => now - timestamp < WINDOW_MS);
-        
-        if (requestTimestamps.length >= MAX_REQUESTS) {
-            res.writeHead(429, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ message: 'Too many requests. Please try again later.' }));
-        }
-        
-        requestTimestamps.push(now);
+        const endpointType = reqUrl.pathname === '/api/forecast' ? 'forecast' : 'weather';
+        const params = Object.fromEntries(reqUrl.searchParams.entries());
+        const forwarded = req.headers['x-forwarded-for'];
+        const clientIp = typeof forwarded === 'string'
+            ? forwarded.split(',').at(-1).trim()
+            : (req.socket?.remoteAddress || 'unknown');
 
-        if (!API_KEY) {
-            res.writeHead(500, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ message: 'Server missing OPENWEATHER_API_KEY' }));
-        }
-
-        const endpoint = reqUrl.pathname === '/api/forecast' ? 'forecast' : 'weather';
-        const forwardUrl = new URL(`${OW_BASE}/${endpoint}`);
-
-        // Forward query params (q, lat, lon) and enforce metric + secret API key
-        reqUrl.searchParams.forEach((value, key) => {
-            if (key !== 'appid') forwardUrl.searchParams.set(key, value);
+        const result = await handleWeatherRequest({
+            method: req.method,
+            endpointType,
+            params,
+            clientIp,
         });
-        forwardUrl.searchParams.set('units', 'metric');
-        forwardUrl.searchParams.set('appid', API_KEY);
 
-        try {
-            const owRes = await fetch(forwardUrl);
-            const data = await owRes.text();
-            res.writeHead(owRes.status, { 'Content-Type': 'application/json' });
-            return res.end(data);
-        } catch (err) {
-            res.writeHead(502, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ message: 'Failed to reach OpenWeatherMap' }));
-        }
+        res.writeHead(result.statusCode, result.headers);
+        return res.end(result.body);
     }
 
-    // 2. Serve Static Frontend Files (index.html, styles.css, app.js)
-    // Block access to secret files just in case
-    if (reqUrl.pathname.includes('config.js') || reqUrl.pathname.includes('.env')) {
-        res.writeHead(403);
+    // 2. Serve Static Frontend Files (block secret/server files)
+    const blockedNames = ['config.js', '.env', 'server.js', 'package.json', 'package-lock.json'];
+    if (
+        blockedNames.some((name) => reqUrl.pathname.includes(name)) ||
+        reqUrl.pathname.startsWith('/lib') ||
+        reqUrl.pathname.startsWith('/tests') ||
+        reqUrl.pathname.startsWith('/netlify')
+    ) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
         return res.end('Forbidden');
     }
 
@@ -71,7 +58,7 @@ const server = http.createServer(async (req, res) => {
     const filePath = path.resolve(safeRoot, reqUrl.pathname === '/' ? 'index.html' : `.${reqUrl.pathname}`);
 
     if (filePath !== safeRoot && !filePath.startsWith(safeRoot + path.sep)) {
-        res.writeHead(403);
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
         return res.end('Forbidden');
     }
 
